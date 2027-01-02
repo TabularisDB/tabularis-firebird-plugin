@@ -10,14 +10,88 @@ use rsfbclient_core::{
     TransactionConfiguration,
 };
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    sync::{Mutex, OnceLock},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AttachmentTarget {
+    host: String,
+    port: u16,
+    database: String,
+}
+
+impl AttachmentTarget {
+    fn from_params(params: &ConnectionParams) -> Self {
+        let host = params
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .unwrap_or("localhost")
+            .to_ascii_lowercase();
+        let port = params.port.unwrap_or(3050);
+        let database = params.database.as_deref().unwrap_or("").trim().to_string();
+        Self {
+            host,
+            port,
+            database,
+        }
+    }
+}
 
 struct Session {
     connection: ConnectionParams,
     client: Client,
+    attachment_id: Option<i64>,
 }
 thread_local! { static SESSIONS: RefCell<HashMap<String, Session>> = RefCell::new(HashMap::new()); }
+static OWNED_ATTACHMENTS: OnceLock<Mutex<HashMap<String, (AttachmentTarget, i64)>>> =
+    OnceLock::new();
 const MAX_SESSIONS: usize = 32;
+
+fn owned_attachments() -> &'static Mutex<HashMap<String, (AttachmentTarget, i64)>> {
+    OWNED_ATTACHMENTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn owned_attachment_ids(params: &ConnectionParams) -> HashSet<i64> {
+    let target = AttachmentTarget::from_params(params);
+    owned_attachments()
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|(entry_target, _)| *entry_target == target)
+        .map(|(_, id)| *id)
+        .collect()
+}
+
+fn track_owned_attachment(session_id: &str, params: &ConnectionParams, attachment_id: Option<i64>) {
+    let mut owned = owned_attachments().lock().unwrap();
+    match attachment_id {
+        Some(id) => {
+            owned.insert(
+                session_id.to_string(),
+                (AttachmentTarget::from_params(params), id),
+            );
+        }
+        None => {
+            owned.remove(session_id);
+        }
+    }
+}
+
+fn untrack_owned_attachment(session_id: &str) {
+    owned_attachments().lock().unwrap().remove(session_id);
+}
+
+fn query_attachment_id(client: &mut Client) -> Result<i64, PluginError> {
+    let res = client.query("SELECT CURRENT_CONNECTION FROM RDB$DATABASE", 0, None)?;
+    res["rows"][0][0]
+        .as_i64()
+        .ok_or_else(|| PluginError::internal("Missing Firebird attachment ID"))
+}
 
 pub fn id(params: &Value) -> Result<Option<&str>, PluginError> {
     match params.get("session_id") {
@@ -61,15 +135,23 @@ pub fn run(
         Ok(saved) => saved,
         Err(error) => return (Err(error), true),
     };
-    let client = match saved {
-        Some(session) => Ok(session.client),
-        None => Client::connect(connection.clone()),
+    let (client, mut attachment_id) = match saved {
+        Some(session) => (Ok(session.client), session.attachment_id),
+        None => (Client::connect(connection.clone()), None),
     };
     let mut client = match client {
         Ok(client) => client,
-        Err(error) => return (Err(error), false),
+        Err(error) => {
+            if let Some(id) = session_id {
+                untrack_owned_attachment(id);
+            }
+            return (Err(error), false);
+        }
     };
     if let Err(error) = client.bind_request(&connection) {
+        if let Some(id) = session_id {
+            untrack_owned_attachment(id);
+        }
         return (Err(error), false);
     }
     let deadline = Deadline::query(
@@ -89,20 +171,40 @@ pub fn run(
                 result = Err(PluginError::invalid_params(
                     "At most 32 transactions may be open; release another session first",
                 ));
-            } else if let Err(error) = client.park() {
-                result = Err(error);
             } else {
-                SESSIONS.with(|s| {
-                    s.borrow_mut()
-                        .insert(id.into(), Session { connection, client })
-                });
-                return (result, true);
+                if attachment_id.is_none() {
+                    match query_attachment_id(&mut client) {
+                        Ok(att_id) => attachment_id = Some(att_id),
+                        Err(error) => result = Err(error),
+                    }
+                }
+                if result.is_ok() {
+                    if let Err(error) = client.park() {
+                        result = Err(error);
+                    } else {
+                        track_owned_attachment(id, &connection, attachment_id);
+                        SESSIONS.with(|s| {
+                            s.borrow_mut().insert(
+                                id.into(),
+                                Session {
+                                    connection,
+                                    client,
+                                    attachment_id,
+                                },
+                            )
+                        });
+                        return (result, true);
+                    }
+                }
             }
         } else {
             result = Err(PluginError::invalid_params(
                 "Explicit transactions require session_id",
             ));
         }
+    }
+    if let Some(id) = session_id {
+        untrack_owned_attachment(id);
     }
     // Drop rolls back any remaining transaction, also after parsing/validation failures.
     if let Err(error) = &mut result {
@@ -118,6 +220,7 @@ pub fn run(
 
 pub fn release(params: &Value) -> Result<Value, PluginError> {
     let id = id(params)?.ok_or_else(|| PluginError::invalid_params("session_id is required"))?;
+    untrack_owned_attachment(id);
     if let Some(mut session) = SESSIONS.with(|s| s.borrow_mut().remove(id)) {
         session.client.bind_request(&session.connection)?;
         let _deadline = Deadline::query(&control::current(), 5);
@@ -358,6 +461,41 @@ mod tests {
         other = connection.clone();
         other.charset = "WIN1252";
         assert!(!same_attachment(&connection, &other));
+    }
+
+    #[test]
+    fn owned_attachment_ids_are_scoped_by_server_and_database() {
+        let a_default = ConnectionParams::from_value(
+            &json!({"database": "/data/a.fdb", "username": "u", "password": "p"}),
+        )
+        .unwrap();
+        let a_explicit = ConnectionParams::from_value(&json!({
+            "host": "LOCALHOST",
+            "port": 3050,
+            "database": "/data/a.fdb",
+            "username": "u",
+            "password": "p"
+        }))
+        .unwrap();
+        let b_db = ConnectionParams::from_value(&json!({
+            "host": "localhost",
+            "port": 3050,
+            "database": "/data/b.fdb",
+            "username": "u",
+            "password": "p"
+        }))
+        .unwrap();
+
+        track_owned_attachment("test-scope-b", &b_db, Some(40));
+        assert!(owned_attachment_ids(&b_db).contains(&40));
+        assert!(!owned_attachment_ids(&a_default).contains(&40));
+        assert!(!owned_attachment_ids(&a_explicit).contains(&40));
+
+        track_owned_attachment("test-scope-a", &a_default, Some(40));
+        assert!(owned_attachment_ids(&a_explicit).contains(&40));
+
+        untrack_owned_attachment("test-scope-a");
+        untrack_owned_attachment("test-scope-b");
     }
     #[test]
     fn parses_only_complete_transaction_commands() {

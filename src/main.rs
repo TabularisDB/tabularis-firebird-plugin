@@ -25,33 +25,20 @@ mod failure_tests;
 
 fn main() {
     let active = Arc::new(Mutex::new(HashMap::<String, Arc<control::Control>>::new()));
-    let worker_active = active.clone();
-    let (sender, receiver) =
-        mpsc::sync_channel::<(String, Option<String>, Arc<control::Control>)>(32);
-    let worker = std::thread::spawn(move || {
-        for (line, key, control) in receiver {
-            let response = control::run(control.clone(), || match control.check() {
-                Ok(()) => rpc::handle_line(&line),
-                Err(error) => rpc::error_response(
-                    serde_json::from_str::<serde_json::Value>(&line).unwrap()["id"].clone(),
-                    error.code,
-                    &error.message,
-                ),
-            });
-            if let Some(key) = key {
-                worker_active.lock().unwrap().remove(&key);
-            }
-            write_response(&response);
-        }
-    });
+    let (sender, worker) = spawn_worker(active.clone());
+    // Dedicated worker for server-session monitoring so listing/cancelling/terminating
+    // never queues behind a long-running query on the primary worker.
+    let (session_sender, session_worker) = spawn_worker(active.clone());
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
         let parsed = serde_json::from_str::<serde_json::Value>(&line);
+        let mut is_server_session_rpc = false;
         if let Ok(request) = &parsed {
-            if request.get("method").and_then(|v| v.as_str()) == Some("cancel") {
+            let method = request.get("method").and_then(|v| v.as_str());
+            if method == Some("cancel") {
                 if let Some(id) = request.get("params").and_then(|p| p.get("id")) {
                     if let Some(control) = active.lock().unwrap().get(&id.to_string()) {
                         control.cancel();
@@ -62,6 +49,10 @@ fn main() {
             if request.is_object() && request.get("id").is_none() {
                 continue;
             }
+            is_server_session_rpc = matches!(
+                method,
+                Some("list_server_sessions" | "cancel_server_session" | "terminate_server_session")
+            );
         }
         let key = parsed
             .as_ref()
@@ -81,7 +72,12 @@ fn main() {
             }
             requests.insert(key.clone(), control.clone());
         }
-        if let Err(error) = sender.try_send((line, key, control)) {
+        let target_sender = if is_server_session_rpc {
+            &session_sender
+        } else {
+            &sender
+        };
+        if let Err(error) = target_sender.try_send((line, key, control)) {
             let (mpsc::TrySendError::Full((line, key, _))
             | mpsc::TrySendError::Disconnected((line, key, _))) = error;
             if let Some(key) = key {
@@ -99,7 +95,34 @@ fn main() {
         }
     }
     drop(sender);
+    drop(session_sender);
     let _ = worker.join();
+    let _ = session_worker.join();
+}
+
+type RpcJob = (String, Option<String>, Arc<control::Control>);
+
+fn spawn_worker(
+    worker_active: Arc<Mutex<HashMap<String, Arc<control::Control>>>>,
+) -> (mpsc::SyncSender<RpcJob>, std::thread::JoinHandle<()>) {
+    let (sender, receiver) = mpsc::sync_channel::<RpcJob>(32);
+    let worker = std::thread::spawn(move || {
+        for (line, key, control) in receiver {
+            let response = control::run(control.clone(), || match control.check() {
+                Ok(()) => rpc::handle_line(&line),
+                Err(error) => rpc::error_response(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap()["id"].clone(),
+                    error.code,
+                    &error.message,
+                ),
+            });
+            if let Some(key) = key {
+                worker_active.lock().unwrap().remove(&key);
+            }
+            write_response(&response);
+        }
+    });
+    (sender, worker)
 }
 
 fn write_response(response: &serde_json::Value) {

@@ -38,7 +38,9 @@
     "drop_table_sql": true,
     "readonly": false,
     "explain": true,
-    "table_query_templates": true
+    "table_query_templates": true,
+    "server_sessions": true,
+    "server_session_cancel": true
   },
   "settings": [
     {"key":"role","label":"SQL role","type":"string","default":"","description":"Optional SQL role. Quote case-sensitive names, for example \"Reader\". Per-connection extra.role overrides this default."},

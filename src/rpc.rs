@@ -95,6 +95,11 @@ pub fn handle_line(line: &str) -> Value {
         "drop_index" => handlers::ddl::drop_index(id, &params),
         "drop_foreign_key" => handlers::ddl::drop_foreign_key(id, &params),
 
+        // Server sessions.
+        "list_server_sessions" => handlers::server_sessions::list(id, &params),
+        "cancel_server_session" => handlers::server_sessions::cancel(id, &params),
+        "terminate_server_session" => handlers::server_sessions::terminate(id, &params),
+
         other => not_implemented(id, other),
     }
 }
